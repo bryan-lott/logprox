@@ -43,16 +43,18 @@ PORT=8080 CONFIG_FILE=custom.yaml cargo run
 
 ```
 src/
-├── main.rs              # Entry point, server setup, router config
-├── lib.rs               # Crate-level docs, module exports
+├── main.rs              # Entry point, server setup
+├── lib.rs               # Crate-level docs, module exports, router()
+├── timefmt.rs           # RFC 3339 log timestamps (no date/time dependency)
 ├── config/
 │   ├── mod.rs          # Config, ConfigHolder (RwLock wrapper), rule matching logic, regex cache
 │   ├── request.rs      # LoggingConfig, DropConfig, MatchConditions, CaptureConfig
 │   └── response.rs     # ResponseLoggingConfig, ResponseMatchConditions, ResponseCaptureConfig
 ├── handlers/
 │   ├── mod.rs          # Module exports
-│   ├── api.rs          # Health, config, reload endpoints
-│   └── proxy.rs        # proxy_handler, SSRF validation, header filtering, error types
+│   ├── api.rs          # Health, config, reload endpoints; AdminAuth + require_admin guard
+│   ├── proxy.rs        # proxy_handler, header filtering, response size cap, error types
+│   └── ssrf.rs         # validate_upstream_ssrf, is_non_public_ip, PublicOnlyResolver
 
 benches/                 # Criterion benchmarks
 ├── proxy_latency.rs    # End-to-end proxy latency (direct vs proxied)
@@ -70,17 +72,25 @@ tests/                   # Integration & unit tests
 
 **Proxy Handler Order**: body read → drop check → URL extract → SSRF validate → log request → forward → log response. Drop check runs before URL extraction so drop rules apply to any path (including malformed/non-URL paths).
 
-**SSRF Protection**: `validate_upstream_ssrf` in `proxy.rs` runs before forwarding. Default policy: http/https only, private/loopback IPs blocked. Controlled via `upstream:` config section (`UpstreamConfig`). Set `allow_private_networks: true` when proxying to internal services. Benchmarks proxy localhost so they use `UpstreamConfig { allow_private_networks: true, ..Default::default() }`.
+**Query String**: forwarded to the upstream; matched by `match_conditions.query.patterns` (raw query, `""` when absent; path patterns never see it); logged as `query` (request, when `capture.query`) and `request_query` (response).
 
-**Lazy Static HTTP Client**: `static HTTP_CLIENT: LazyLock<reqwest::Client>` — single global client, initialized on first use.
+**SSRF Protection**: `validate_upstream_ssrf` in `ssrf.rs` checks the URL (scheme, allow/deny lists, IP literals via `url.host()`) before forwarding; hostnames are checked after DNS by `PublicOnlyResolver`, and redirects are never followed. Default policy: http/https only, non-public IPs blocked. Controlled via `upstream:` config section (`UpstreamConfig`). Set `allow_private_networks: true` when proxying to internal services. Benchmarks proxy localhost so they use `UpstreamConfig { allow_private_networks: true, ..Default::default() }`.
+
+**Slow Clients**: `logprox::serve` (used by `main.rs`) closes connections whose headers don't arrive within `server.header_read_timeout`; `proxy_handler` returns 408 when the body takes longer than `server.body_read_timeout`.
+
+**Drop Rule Matching**: `should_drop_request_parts` matches path/query patterns against the raw text and `normalize_for_matching` (percent-decoded once, lowercased); logging rules use the raw text only.
+
+**Lazy Static HTTP Clients**: `PUBLIC_ONLY_HTTP_CLIENT` (public-only DNS resolver, env proxies ignored; the default) and `HTTP_CLIENT` (used when `allow_private_networks` is true or `allowed_hosts` is set). Both have redirects disabled; `rewrite_location` turns `Location` into proxy form.
+
+**Admin Endpoints**: `/config` and `/config/reload` sit behind `require_admin`: disabled (403) without `LOGPROX_ADMIN_TOKEN`, otherwise `Authorization: Bearer <token>` required (401). No client-address exception, on purpose.
 
 ## Key Implementation Details
 
 - **Regex Caching**: `static REGEX_CACHE: LazyLock<RwLock<HashMap<String, Arc<Regex>>>>` — compiled once, reused across all requests and threads. Pre-warmed at config load via `prewarm_regex_cache`. Fast path checks read lock first; slow path upgrades to write lock to insert.
 - **Header Filtering**: `HOP_BY_HOP` const applied to both forwarded request headers and proxied response headers (RFC 7230 §6.1).
 - **RwLock**: `parking_lot::RwLock` — no poisoning, faster than std. Readers only block on config reload writes.
-- **Body Size Cap**: `MAX_BODY_SIZE = 10MB` — returns 413 if exceeded, prevents OOM.
-- **Error Handling**: `ProxyError` enum with JSON responses. URL never echoed back in error messages (prevents info leakage).
+- **Body Size Cap**: `MAX_BODY_SIZE = 10MB` — returns 413 if exceeded, prevents OOM. Upstream responses are capped by `upstream.max_response_bytes` (502 beyond it).
+- **Error Handling**: `ProxyError` enum with JSON responses. `UpstreamRequestFailed` includes reqwest's error text, which names the requested URL.
 
 ## Testing Notes
 

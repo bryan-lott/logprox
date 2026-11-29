@@ -1,3 +1,4 @@
+use super::ssrf::{is_blocked_by_resolver, requires_public_resolution, validate_upstream_ssrf, PublicOnlyResolver};
 use crate::config::{CaptureConfig, ConfigHolder, ResponseCaptureConfig};
 use axum::extract::Request;
 use axum::{
@@ -23,6 +24,8 @@ pub enum ProxyError {
     TimeoutError,
     BodyReadError,
     BodyTooLarge,
+    /// The client didn't finish sending the request body within `server.body_read_timeout`.
+    RequestBodyTimeout,
 }
 
 impl IntoResponse for ProxyError {
@@ -59,6 +62,10 @@ impl IntoResponse for ProxyError {
                 StatusCode::PAYLOAD_TOO_LARGE,
                 serde_json::json!({"error": "Request body too large"}),
             ),
+            ProxyError::RequestBodyTimeout => (
+                StatusCode::REQUEST_TIMEOUT,
+                serde_json::json!({"error": "Request body not received in time"}),
+            ),
         };
 
         Response::builder()
@@ -69,8 +76,22 @@ impl IntoResponse for ProxyError {
     }
 }
 
+/// Client for configs that allow private upstreams (or name them in an allowlist).
 static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
+        // Redirects go back to the client: following them here would skip the SSRF checks.
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("Failed to create HTTP client")
+});
+
+/// Client whose resolver only yields public addresses (the default config). It ignores
+/// HTTP(S)_PROXY/ALL_PROXY: an egress proxy would resolve hostnames itself, skipping the check.
+static PUBLIC_ONLY_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .dns_resolver(Arc::new(PublicOnlyResolver))
         .build()
         .expect("Failed to create HTTP client")
 });
@@ -91,6 +112,10 @@ fn filter_headers(headers: &HeaderMap) -> reqwest::header::HeaderMap {
     let mut result = reqwest::header::HeaderMap::new();
     for (name, value) in headers.iter() {
         let name_str = name.as_str();
+        // The client's Host names this proxy; the HTTP client sets it from the upstream URL.
+        if name_str.eq_ignore_ascii_case("host") {
+            continue;
+        }
         if !HOP_BY_HOP.iter().any(|h| h.eq_ignore_ascii_case(name_str)) {
             if let Ok(key) = reqwest::header::HeaderName::from_bytes(name.as_str().as_bytes()) {
                 if let Ok(val) = reqwest::header::HeaderValue::from_bytes(value.as_bytes()) {
@@ -110,19 +135,32 @@ pub async fn proxy_handler(State(config): State<Arc<ConfigHolder>>, req: Request
     let method_str = req.method().as_str().to_string();
     let headers = req.headers().clone();
     let req_path = req.uri().path().to_string();
+    let req_query = req.uri().query().map(str::to_string);
+    let request_line = RequestLine {
+        method: &method_str,
+        path: &req_path,
+        query: req_query.as_deref(),
+    };
 
     // --- Read body (with size cap) before any rule evaluation ---
     // Rules with body conditions need the real body to match correctly.
-    let body_bytes = match axum::body::to_bytes(req.into_body(), MAX_BODY_SIZE).await {
-        Ok(b) => b,
-        Err(_) => return ProxyError::BodyTooLarge.into_response(),
-    };
+    let body_read_timeout = config
+        .get()
+        .server
+        .parse_body_read_timeout()
+        .unwrap_or(std::time::Duration::from_secs(30));
+    let body_bytes =
+        match tokio::time::timeout(body_read_timeout, axum::body::to_bytes(req.into_body(), MAX_BODY_SIZE)).await {
+            Ok(Ok(b)) => b,
+            Ok(Err(_)) => return ProxyError::BodyTooLarge.into_response(),
+            Err(_) => return ProxyError::RequestBodyTimeout.into_response(),
+        };
     let body_content = String::from_utf8_lossy(&body_bytes).to_string();
 
     // --- Drop check (with real body, before URL extraction so drop rules apply to all paths) ---
     let drop_response = {
         let cfg = config.get();
-        cfg.should_drop_request_parts(&method_str, &req_path, &headers, &body_content)
+        cfg.should_drop_request_parts(&method_str, &req_path, req_query.as_deref(), &headers, &body_content)
     };
 
     if let Some(drop_resp) = drop_response {
@@ -135,8 +173,7 @@ pub async fn proxy_handler(State(config): State<Arc<ConfigHolder>>, req: Request
         let cfg = config.get();
         if let Some(capture) = cfg.should_log_response(response.status().as_u16(), response.headers(), "") {
             log_response(
-                &method_str,
-                &req_path,
+                &request_line,
                 response.status().as_u16(),
                 response.headers(),
                 capture,
@@ -149,19 +186,28 @@ pub async fn proxy_handler(State(config): State<Arc<ConfigHolder>>, req: Request
     }
 
     // --- Extract upstream URL (after drop check so drop rules apply to any path) ---
-    let upstream_url = match extract_upstream_url(&req_path) {
+    let upstream_target = match &req_query {
+        Some(query) => format!("{req_path}?{query}"),
+        None => req_path.clone(),
+    };
+    let upstream_url = match extract_upstream_url(&upstream_target) {
         Ok(url) => url,
         Err(e) => return e.into_response(),
     };
 
     // --- SSRF validation ---
-    {
+    let client = {
         let cfg = config.get();
         if let Err(reason) = validate_upstream_ssrf(&upstream_url, &cfg.upstream) {
             tracing::warn!(upstream = %upstream_url, reason = %reason, "upstream blocked");
             return ProxyError::BlockedUpstream.into_response();
         }
-    }
+        if requires_public_resolution(&cfg.upstream) {
+            &*PUBLIC_ONLY_HTTP_CLIENT
+        } else {
+            &*HTTP_CLIENT
+        }
+    };
 
     // --- Get timeout and log config (with real body) ---
     let (timeout, log_request_config) = {
@@ -172,12 +218,20 @@ pub async fn proxy_handler(State(config): State<Arc<ConfigHolder>>, req: Request
             .rules
             .iter()
             .find(|rule| {
-                cfg.matches_rule_parts(&method_str, &req_path, &headers, &body_content, &rule.match_conditions)
+                cfg.matches_rule_parts(
+                    &method_str,
+                    &req_path,
+                    req_query.as_deref(),
+                    &headers,
+                    &body_content,
+                    &rule.match_conditions,
+                )
             })
-            .and_then(|rule| rule.timeout.as_deref().and_then(parse_duration_string));
+            .and_then(|rule| rule.timeout.as_deref().and_then(parse_duration_string))
+            .or_else(|| cfg.upstream.parse_timeout());
 
         let log_cfg = cfg
-            .should_log_request_parts(&method_str, &req_path, &headers, &body_content)
+            .should_log_request_parts(&method_str, &req_path, req_query.as_deref(), &headers, &body_content)
             .cloned();
 
         (timeout, log_cfg)
@@ -186,8 +240,7 @@ pub async fn proxy_handler(State(config): State<Arc<ConfigHolder>>, req: Request
     // --- Log request if configured ---
     if let Some(ref capture_config) = log_request_config {
         log_request(
-            &method_str,
-            &req_path,
+            &request_line,
             &headers,
             capture_config,
             std::time::Duration::default(),
@@ -203,7 +256,7 @@ pub async fn proxy_handler(State(config): State<Arc<ConfigHolder>>, req: Request
     };
 
     let filtered_headers = filter_headers(&headers);
-    let mut request_builder = HTTP_CLIENT.request(method, &upstream_url).headers(filtered_headers);
+    let mut request_builder = client.request(method, &upstream_url).headers(filtered_headers);
 
     if !body_bytes.is_empty() {
         request_builder = request_builder.body(reqwest::Body::from(body_bytes));
@@ -215,6 +268,10 @@ pub async fn proxy_handler(State(config): State<Arc<ConfigHolder>>, req: Request
     let upstream_resp = match request_builder.send().await {
         Ok(resp) => resp,
         Err(e) if e.is_timeout() => return ProxyError::TimeoutError.into_response(),
+        Err(e) if is_blocked_by_resolver(&e) => {
+            tracing::warn!(upstream = %upstream_url, "upstream blocked: resolves to non-public address");
+            return ProxyError::BlockedUpstream.into_response();
+        }
         Err(e) => return ProxyError::UpstreamRequestFailed(e.to_string()).into_response(),
     };
 
@@ -228,6 +285,11 @@ pub async fn proxy_handler(State(config): State<Arc<ConfigHolder>>, req: Request
         let name_str = name.as_str();
         if !HOP_BY_HOP.iter().any(|h| h.eq_ignore_ascii_case(name_str)) {
             if let Ok(header_name) = HeaderName::from_bytes(name_str.as_bytes()) {
+                let value = if header_name == axum::http::header::LOCATION && status.is_redirection() {
+                    rewrite_location(&upstream_url, value)
+                } else {
+                    value.clone()
+                };
                 if let Ok(header_value) = HeaderValue::from_bytes(value.as_bytes()) {
                     resp_headers.insert(header_name.clone(), header_value.clone());
                     response_builder = response_builder.header(header_name, header_value);
@@ -236,11 +298,10 @@ pub async fn proxy_handler(State(config): State<Arc<ConfigHolder>>, req: Request
         }
     }
 
-    let resp_body_bytes = match upstream_resp.bytes().await {
+    let max_response_bytes = config.get().upstream.max_response_bytes;
+    let resp_body_bytes = match read_limited_body(upstream_resp, max_response_bytes).await {
         Ok(b) => b,
-        Err(e) => {
-            return ProxyError::UpstreamRequestFailed(format!("Failed to read response body: {}", e)).into_response()
-        }
+        Err(e) => return e.into_response(),
     };
 
     // Decode response body only if response_logging is active (avoids allocation otherwise)
@@ -262,8 +323,7 @@ pub async fn proxy_handler(State(config): State<Arc<ConfigHolder>>, req: Request
         if let Some(capture) = cfg.should_log_response(final_resp.status().as_u16(), &resp_headers, &resp_body_content)
         {
             log_response(
-                &method_str,
-                &req_path,
+                &request_line,
                 final_resp.status().as_u16(),
                 &resp_headers,
                 capture,
@@ -274,6 +334,45 @@ pub async fn proxy_handler(State(config): State<Arc<ConfigHolder>>, req: Request
     }
 
     final_resp
+}
+
+/// Rewrites a redirect target into proxy form (`/<absolute upstream URL>`), resolving it against
+/// the upstream URL, so a client that follows it comes back through the proxy and its checks.
+/// Values that aren't valid URL references are passed through unchanged.
+fn rewrite_location(upstream_url: &str, value: &reqwest::header::HeaderValue) -> reqwest::header::HeaderValue {
+    value
+        .to_str()
+        .ok()
+        .and_then(|location| reqwest::Url::parse(upstream_url).ok()?.join(location).ok())
+        .and_then(|target| reqwest::header::HeaderValue::from_str(&format!("/{target}")).ok())
+        .unwrap_or_else(|| value.clone())
+}
+
+/// Reads the upstream body, failing once it exceeds `limit` bytes instead of buffering it all.
+async fn read_limited_body(mut resp: reqwest::Response, limit: usize) -> Result<axum::body::Bytes, ProxyError> {
+    let too_large = || ProxyError::UpstreamRequestFailed(format!("Upstream response larger than {limit} bytes"));
+    if resp.content_length().is_some_and(|len| len > limit as u64) {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if body.len() + chunk.len() > limit {
+                    return Err(too_large());
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => return Ok(body.into()),
+            Err(e) if e.is_timeout() => return Err(ProxyError::TimeoutError),
+            Err(e) => {
+                return Err(ProxyError::UpstreamRequestFailed(format!(
+                    "Failed to read response body: {}",
+                    e
+                )))
+            }
+        }
+    }
 }
 
 pub fn extract_upstream_url(path: &str) -> Result<String, ProxyError> {
@@ -290,9 +389,16 @@ pub fn extract_upstream_url(path: &str) -> Result<String, ProxyError> {
     Ok(url_str.to_string())
 }
 
+/// The parts of the client's request line that log entries identify it by.
+struct RequestLine<'a> {
+    method: &'a str,
+    path: &'a str,
+    /// Raw query string without the `?`, if the request had one.
+    query: Option<&'a str>,
+}
+
 fn log_request(
-    method: &str,
-    path: &str,
+    request: &RequestLine<'_>,
     req_headers: &HeaderMap,
     capture_config: &CaptureConfig,
     duration: std::time::Duration,
@@ -301,14 +407,17 @@ fn log_request(
 ) {
     let mut log_entry = serde_json::json!({
         "type": "request",
-        "timestamp": chrono::Utc::now().to_rfc3339(),
+        "timestamp": crate::timefmt::rfc3339_utc(std::time::SystemTime::now()),
     });
 
     if capture_config.method {
-        log_entry["method"] = method.into();
+        log_entry["method"] = request.method.into();
     }
     if capture_config.path {
-        log_entry["path"] = path.into();
+        log_entry["path"] = request.path.into();
+    }
+    if let Some(query) = request.query.filter(|_| capture_config.query) {
+        log_entry["query"] = query.into();
     }
     if capture_config.timing {
         log_entry["duration_ms"] = (duration.as_millis() as u64).into();
@@ -340,8 +449,7 @@ fn log_request(
 }
 
 fn log_response(
-    req_method: &str,
-    req_path: &str,
+    request: &RequestLine<'_>,
     resp_status: u16,
     resp_headers: &HeaderMap,
     capture_config: &ResponseCaptureConfig,
@@ -350,10 +458,13 @@ fn log_response(
 ) {
     let mut log_entry = serde_json::json!({
         "type": "response",
-        "timestamp": chrono::Utc::now().to_rfc3339(),
-        "request_method": req_method,
-        "request_path": req_path,
+        "timestamp": crate::timefmt::rfc3339_utc(std::time::SystemTime::now()),
+        "request_method": request.method,
+        "request_path": request.path,
     });
+    if let Some(query) = request.query {
+        log_entry["request_query"] = query.into();
+    }
 
     if capture_config.status_code {
         log_entry["status_code"] = resp_status.into();
@@ -382,56 +493,6 @@ fn log_response(
         "{}",
         serde_json::to_string(&log_entry).unwrap_or_else(|_| "Failed to serialize response log".to_string())
     );
-}
-
-fn is_private_ipv6(ip: std::net::Ipv6Addr) -> bool {
-    let b = ip.octets();
-    ip.is_loopback()               // ::1
-    || ip.is_unspecified()         // ::
-    || (b[0] & 0xfe) == 0xfc      // fc00::/7 unique-local
-    || (b[0] == 0xfe && (b[1] & 0xc0) == 0x80) // fe80::/10 link-local
-}
-
-/// Returns Err with a reason string if the upstream URL should be blocked.
-fn validate_upstream_ssrf(url_str: &str, cfg: &crate::config::UpstreamConfig) -> Result<(), &'static str> {
-    let url = url_str.parse::<reqwest::Url>().map_err(|_| "invalid URL")?;
-
-    // Scheme check
-    if !cfg.allowed_schemes.iter().any(|s| s.eq_ignore_ascii_case(url.scheme())) {
-        return Err("scheme not allowed");
-    }
-
-    let host_str = url.host_str().ok_or("no host")?;
-
-    // Allowlist: if set, host must be in it (allowlist takes priority)
-    if !cfg.allowed_hosts.is_empty() {
-        return if cfg.allowed_hosts.iter().any(|h| h == host_str) {
-            Ok(())
-        } else {
-            Err("host not in allowlist")
-        };
-    }
-
-    // Denylist
-    if cfg.denied_hosts.iter().any(|h| h == host_str) {
-        return Err("host explicitly denied");
-    }
-
-    // Private-network block (literal IPs only; domain names require DNS to verify)
-    if !cfg.allow_private_networks {
-        if let Ok(ipv4) = host_str.parse::<std::net::Ipv4Addr>() {
-            if ipv4.is_loopback() || ipv4.is_private() || ipv4.is_link_local() || ipv4.is_unspecified() {
-                return Err("private/loopback address blocked");
-            }
-        } else if let Ok(ipv6) = host_str.parse::<std::net::Ipv6Addr>() {
-            if is_private_ipv6(ipv6) {
-                return Err("private/loopback address blocked");
-            }
-        }
-        // Domain → allow; attacker can bypass via DNS rebinding (documented limitation)
-    }
-
-    Ok(())
 }
 
 pub fn parse_duration_string(s: &str) -> Option<std::time::Duration> {

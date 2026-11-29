@@ -94,7 +94,10 @@ fn bench_config_locking(c: &mut Criterion) {
     let mut group = c.benchmark_group("config_locking");
 
     let config = Arc::new(ConfigHolder::new(Config {
-        server: logprox::config::ServerConfig { port: 3000 },
+        server: logprox::config::ServerConfig {
+            port: 3000,
+            ..Default::default()
+        },
         logging: logprox::config::LoggingConfig {
             default: false,
             rules: vec![],
