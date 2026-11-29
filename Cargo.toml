@@ -28,7 +28,7 @@ axum = { version = "0.7", features = ["macros"] }
 reqwest = { version = "0.12", features = ["json", "stream"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json"] }
-parking_lot = "0.12"
+parking_lot = "0.13"
 serde = { version = "1.0", features = ["derive"] }
 serde_norway = "0.9"
 regex = "1.5"
