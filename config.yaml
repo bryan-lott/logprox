@@ -24,6 +24,10 @@ logging:
         headers:
           # Required headers and their values (regex)
           "content-type": "application/json.*"
+        # query:
+        #   # Regex patterns for the raw query string (no leading "?"), at least one must match
+        #   patterns:
+        #     - "(^|&)debug=1(&|$)"
       capture:
         # What to capture in logs when rule matches
         headers:
@@ -32,6 +36,7 @@ logging:
         body: true
         method: true
         path: true
+        query: true
         timing: true
       timeout: 30s  # 30 second timeout for this rule
 
@@ -43,7 +48,7 @@ logging:
       capture:
         timing: true
         method: true
-      # No timeout = unlimited
+      # No timeout here = upstream.timeout (default 60s)
 
     - name: "Local Test"
       match_conditions:
@@ -54,11 +59,13 @@ logging:
         timing: true
         method: true
         path: true
+        query: true
         headers:
           - "content-type"
           - "user-agent"
-        body: true
-      # No timeout = unlimited (default)
+        # Bodies often carry credentials and personal data; capture them only in narrow rules.
+        body: false
+      # No timeout here = upstream.timeout (default 60s)
 
 drop:
   # Default behavior if no rules match
@@ -117,6 +124,16 @@ upstream:
   # Hosts always blocked regardless of other settings.
   # denied_hosts:
   #   - "169.254.169.254"  # AWS metadata service
+
+  # Hostnames are resolved and blocked when they point at private addresses (unless
+  # allow_private_networks is true or the host is in allowed_hosts). Redirects are returned
+  # to the client rather than followed.
+
+  # Largest upstream response body accepted, in bytes (larger responses get a 502).
+  # max_response_bytes: 104857600  # 100 MiB
+
+  # Upstream timeout used when no matching logging rule sets one.
+  # timeout: 60s
 
 response_logging:
   # Default behavior if no rules match

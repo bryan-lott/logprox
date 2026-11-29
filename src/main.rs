@@ -1,8 +1,4 @@
-pub mod config;
-pub mod handlers;
-
-use axum::routing::{get, post, Router};
-use config::{Config, ConfigHolder};
+use logprox::config::{Config, ConfigHolder};
 use std::sync::Arc;
 use tracing::{info, Level};
 
@@ -19,14 +15,11 @@ async fn main() {
     });
     let config_holder = Arc::new(ConfigHolder::new(config));
 
-    // Build our application with health check and config routes
-    let app = Router::new()
-        .route("/health", get(handlers::get_health_check))
-        .route("/config", get(handlers::get_config))
-        .route("/config/docs", get(handlers::get_config_docs))
-        .route("/config/reload", post(handlers::reload_config))
-        .fallback(handlers::proxy_handler)
-        .with_state(config_holder);
+    let admin = logprox::AdminAuth::from_env();
+    if admin.token.is_none() {
+        info!("LOGPROX_ADMIN_TOKEN not set: /config and /config/reload are disabled");
+    }
+    let app = logprox::router(config_holder, admin);
 
     let port = std::env::var("PORT")
         .unwrap_or_else(|_| "3000".to_string())
@@ -37,5 +30,10 @@ async fn main() {
 
     // Run it
     let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
-    axum::serve(listener, app).await.unwrap();
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    .unwrap();
 }

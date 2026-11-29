@@ -56,7 +56,7 @@ impl LoggingRule {
     }
 }
 
-fn parse_duration_str(s: &str) -> Option<std::time::Duration> {
+pub(crate) fn parse_duration_str(s: &str) -> Option<std::time::Duration> {
     let s = s.trim();
     if s.is_empty() {
         return None;
@@ -72,12 +72,17 @@ fn parse_duration_str(s: &str) -> Option<std::time::Duration> {
 
 /// Conditions that must all be satisfied for a rule to match a request.
 /// Empty collections mean "match anything" for that condition.
-/// Different condition types are ANDed; within path/body pattern lists, any one match suffices (OR).
-#[derive(Debug, Serialize, Deserialize)]
+/// Different condition types are ANDed; within path/query/body pattern lists, any one match
+/// suffices (OR).
+#[derive(Debug, Serialize, Deserialize, Default)]
 pub struct MatchConditions {
     /// Path regex patterns — at least one must match (OR). Empty = match any path.
     #[serde(default)]
     pub path: PathMatch,
+    /// Query string regex patterns — at least one must match (OR). Empty = match any query.
+    /// Matched against the raw query string without the leading `?` (`""` when there is none).
+    #[serde(default)]
+    pub query: QueryMatch,
     /// HTTP methods — request method must appear in the list. Empty = match any method.
     #[serde(default)]
     pub methods: Vec<String>,
@@ -92,6 +97,12 @@ pub struct MatchConditions {
 /// Regex patterns matched against the request path.
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub struct PathMatch {
+    pub patterns: Vec<String>,
+}
+
+/// Regex patterns matched against the raw request query string.
+#[derive(Debug, Serialize, Deserialize, Default)]
+pub struct QueryMatch {
     pub patterns: Vec<String>,
 }
 
@@ -113,6 +124,9 @@ pub struct CaptureConfig {
     pub method: bool,
     #[serde(default)]
     pub path: bool,
+    /// Log the raw query string (when the request has one).
+    #[serde(default)]
+    pub query: bool,
     /// Log elapsed time from request receipt to upstream response.
     #[serde(default)]
     pub timing: bool,

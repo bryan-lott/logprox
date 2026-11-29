@@ -136,6 +136,7 @@ fn test_matches_rule_method() {
     let conditions = MatchConditions {
         path: PathMatch { patterns: vec![] },
         methods: vec!["POST".to_string()],
+        query: QueryMatch::default(),
         headers: std::collections::HashMap::new(),
         body: BodyMatch { patterns: vec![] },
     };
@@ -157,6 +158,7 @@ fn test_matches_rule_path() {
             patterns: vec!["^/health$".to_string()],
         },
         methods: vec![],
+        query: QueryMatch::default(),
         headers: std::collections::HashMap::new(),
         body: BodyMatch { patterns: vec![] },
     };
@@ -178,6 +180,7 @@ fn test_matches_rule_headers() {
     let conditions = MatchConditions {
         path: PathMatch { patterns: vec![] },
         methods: vec![],
+        query: QueryMatch::default(),
         headers,
         body: BodyMatch { patterns: vec![] },
     };
@@ -209,6 +212,7 @@ fn test_matches_rule_combined_conditions() {
             patterns: vec!["/anything.*".to_string()],
         },
         methods: vec!["POST".to_string()],
+        query: QueryMatch::default(),
         headers,
         body: BodyMatch { patterns: vec![] },
     };
@@ -232,6 +236,7 @@ fn test_matches_rule_body() {
     let conditions = MatchConditions {
         path: PathMatch { patterns: vec![] },
         methods: vec![],
+        query: QueryMatch::default(),
         headers: std::collections::HashMap::new(),
         body: BodyMatch {
             patterns: vec![r#""amount":\s*\d+"#.to_string()],
@@ -248,6 +253,7 @@ fn test_matches_rule_body() {
     let conditions_multi = MatchConditions {
         path: PathMatch { patterns: vec![] },
         methods: vec![],
+        query: QueryMatch::default(),
         headers: std::collections::HashMap::new(),
         body: BodyMatch {
             patterns: vec![r#"admin"#.to_string(), r#"secret"#.to_string()],
@@ -582,4 +588,183 @@ fn test_matches_response_rule_body() {
 
     assert!(config.matches_response_rule(200, &headers, "operation successful", &conditions));
     assert!(!config.matches_response_rule(200, &headers, "error occurred", &conditions));
+}
+
+#[test]
+fn test_invalid_upstream_timeout_is_rejected_at_load() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let config_path = temp_dir.path().join("test_config.yaml");
+    std::fs::write(
+        &config_path,
+        "logging:\n  default: false\n  rules: []\ndrop:\n  default: false\n  rules: []\nupstream:\n  timeout: \"soon\"\n",
+    )
+    .unwrap();
+
+    let err = Config::from_file(config_path.to_str().unwrap()).unwrap_err();
+    assert!(err.to_string().contains("upstream.timeout"), "{err}");
+}
+
+#[test]
+fn test_shipped_catch_all_rule_does_not_log_bodies() {
+    let config = Config::from_file("config.yaml").unwrap();
+    let catch_all = config
+        .logging
+        .rules
+        .iter()
+        .find(|r| r.match_conditions.path.patterns == vec![".*"])
+        .expect("config.yaml has a catch-all logging rule");
+    assert!(
+        !catch_all.capture.body,
+        "a catch-all rule that logs bodies writes every request's credentials and personal data to the log"
+    );
+}
+
+fn load_yaml(yaml: &str) -> Result<Config, Box<dyn std::error::Error>> {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let config_path = temp_dir.path().join("test_config.yaml");
+    std::fs::write(&config_path, yaml).unwrap();
+    Config::from_file(config_path.to_str().unwrap())
+}
+
+fn query_conditions(patterns: &[&str]) -> MatchConditions {
+    MatchConditions {
+        query: QueryMatch {
+            patterns: patterns.iter().map(|p| p.to_string()).collect(),
+        },
+        ..Default::default()
+    }
+}
+
+#[test]
+fn test_matches_rule_query() {
+    let config = Config::from_file("config.yaml").unwrap();
+    let conditions = query_conditions(&["(^|&)q=rust(&|$)"]);
+
+    let req = create_test_request(Method::GET, "/search?q=rust&page=2", vec![]);
+    assert!(config.matches_rule(&req, &conditions, ""));
+    let req = create_test_request(Method::GET, "/search?page=2&q=rust", vec![]);
+    assert!(config.matches_rule(&req, &conditions, ""));
+    let req = create_test_request(Method::GET, "/search?q=go", vec![]);
+    assert!(!config.matches_rule(&req, &conditions, ""));
+    // No query string: patterns see "", so this one can't match.
+    let req = create_test_request(Method::GET, "/search", vec![]);
+    assert!(!config.matches_rule(&req, &conditions, ""));
+    // The query isn't part of the path, so `q=rust` in the path doesn't count.
+    let req = create_test_request(Method::GET, "/q=rust", vec![]);
+    assert!(!config.matches_rule(&req, &conditions, ""));
+}
+
+#[test]
+fn test_matches_rule_query_patterns_are_ored_and_raw() {
+    let config = Config::from_file("config.yaml").unwrap();
+    // Matched against the raw (still percent-encoded) query.
+    let conditions = query_conditions(&["debug=1", "name=a%20b"]);
+    let req = create_test_request(Method::GET, "/x?debug=1", vec![]);
+    assert!(config.matches_rule(&req, &conditions, ""));
+    let req = create_test_request(Method::GET, "/x?name=a%20b", vec![]);
+    assert!(config.matches_rule(&req, &conditions, ""));
+    let req = create_test_request(Method::GET, "/x?name=a b".replace(' ', "+").as_str(), vec![]);
+    assert!(!config.matches_rule(&req, &conditions, ""));
+}
+
+#[test]
+fn test_empty_query_patterns_match_any_query() {
+    let config = Config::from_file("config.yaml").unwrap();
+    let conditions = query_conditions(&[]);
+    for uri in ["/x", "/x?a=1", "/x?"] {
+        let req = create_test_request(Method::GET, uri, vec![]);
+        assert!(config.matches_rule(&req, &conditions, ""), "{uri}");
+    }
+    // `^$` selects requests without a query string.
+    let conditions = query_conditions(&["^$"]);
+    let req = create_test_request(Method::GET, "/x", vec![]);
+    assert!(config.matches_rule(&req, &conditions, ""));
+    let req = create_test_request(Method::GET, "/x?a=1", vec![]);
+    assert!(!config.matches_rule(&req, &conditions, ""));
+}
+
+#[test]
+fn test_query_condition_is_anded_with_path_and_method() {
+    let config = Config::from_file("config.yaml").unwrap();
+    let conditions = MatchConditions {
+        path: PathMatch {
+            patterns: vec!["^/api/".to_string()],
+        },
+        methods: vec!["GET".to_string()],
+        ..query_conditions(&["token="])
+    };
+    let req = create_test_request(Method::GET, "/api/users?token=abc", vec![]);
+    assert!(config.matches_rule(&req, &conditions, ""));
+    let req = create_test_request(Method::GET, "/other?token=abc", vec![]);
+    assert!(!config.matches_rule(&req, &conditions, ""));
+    let req = create_test_request(Method::POST, "/api/users?token=abc", vec![]);
+    assert!(!config.matches_rule(&req, &conditions, ""));
+    let req = create_test_request(Method::GET, "/api/users?id=1", vec![]);
+    assert!(!config.matches_rule(&req, &conditions, ""));
+}
+
+#[test]
+fn test_query_rules_load_from_yaml_for_logging_and_drop() {
+    let config = load_yaml(
+        r#"
+logging:
+  default: false
+  rules:
+    - name: "Debug requests"
+      match_conditions:
+        query:
+          patterns: ["debug=true"]
+      capture:
+        path: true
+        query: true
+drop:
+  default: false
+  rules:
+    - name: "No internal flag"
+      match_conditions:
+        query:
+          patterns: ["(^|&)internal="]
+      response:
+        status_code: 451
+"#,
+    )
+    .unwrap();
+
+    let req = create_test_request(Method::GET, "/a?debug=true", vec![]);
+    let capture = config.should_log_request(&req, "").expect("query rule should match");
+    assert!(capture.query);
+    let req = create_test_request(Method::GET, "/a?debug=false", vec![]);
+    assert!(config.should_log_request(&req, "").is_none());
+
+    let req = create_test_request(Method::GET, "/a?x=1&internal=1", vec![]);
+    assert_eq!(config.should_drop_request(&req, "").unwrap().status_code, 451);
+    let req = create_test_request(Method::GET, "/a?notinternal=1", vec![]);
+    assert!(config.should_drop_request(&req, "").is_none());
+}
+
+#[test]
+fn test_invalid_query_pattern_is_rejected_at_load() {
+    for section in ["logging", "drop"] {
+        let rule_tail = if section == "logging" {
+            "      capture: {}\n"
+        } else {
+            "      response:\n        status_code: 403\n"
+        };
+        let other = if section == "logging" { "drop" } else { "logging" };
+        let yaml = format!(
+            "{section}:\n  default: false\n  rules:\n    - name: bad\n      match_conditions:\n        query:\n          patterns: [\"(unclosed\"]\n{rule_tail}{other}:\n  default: false\n  rules: []\n"
+        );
+        let err = load_yaml(&yaml).unwrap_err();
+        assert!(
+            err.to_string().contains("Invalid query pattern '(unclosed'"),
+            "{section}: {err}"
+        );
+    }
+}
+
+#[test]
+fn test_default_logging_captures_the_query() {
+    let config = load_yaml("logging:\n  default: true\n  rules: []\ndrop:\n  default: false\n  rules: []\n").unwrap();
+    let req = create_test_request(Method::GET, "/a?b=c", vec![]);
+    assert!(config.should_log_request(&req, "").unwrap().query);
 }

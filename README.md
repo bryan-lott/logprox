@@ -57,6 +57,7 @@ logging:
       capture:
         method: true
         path: true
+        query: true
         timing: true
 ```
 
@@ -109,8 +110,9 @@ logging:
     - name: "API Monitoring"
       match_conditions:
         path: { patterns: ["/api/.*"] }
+        query: { patterns: ["(^|&)debug=1(&|$)"] }
         methods: ["POST", "PUT"]
-      capture: { method: true, path: true, timing: true }
+      capture: { method: true, path: true, query: true, timing: true }
 
 drop:
   default: false
@@ -151,6 +153,7 @@ http://localhost:3000/https://api.example.com/users/123
 **Matching Logic:**
 
 - Path patterns: At least one must match
+- Query patterns: At least one must match the raw query string (no `?`; `""` if there is none)
 - Methods: Must be in methods list (if specified)
 - Headers: All specified headers must match
 - Body patterns: At least one must match
@@ -161,9 +164,13 @@ http://localhost:3000/https://api.example.com/users/123
 | Endpoint         | Method | Response                    |
 | ---------------- | ------ | --------------------------- |
 | `/health`        | GET    | `200 OK` with body `"OK"`   |
-| `/config`        | GET    | Current JSON configuration  |
+| `/config`        | GET    | Current JSON configuration (admin) |
 | `/config/docs`   | GET    | Configuration documentation |
-| `/config/reload` | POST   | Reload configuration        |
+| `/config/reload` | POST   | Reload configuration (admin)       |
+
+The admin endpoints (`/config`, `/config/reload`) are disabled unless `LOGPROX_ADMIN_TOKEN` is
+set; then they require `Authorization: Bearer <token>`. (A client-address check can't tell a local
+admin from a same-host reverse proxy or a Docker port mapping, so there is no loopback exception.)
 
 ### Usage Examples
 
@@ -171,11 +178,11 @@ http://localhost:3000/https://api.example.com/users/123
 # Health check
 curl http://localhost:3000/health
 
-# Get current config
-curl http://localhost:3000/config | jq .
+# Get current config (LOGPROX_ADMIN_TOKEN must be set on the server)
+curl -H "Authorization: Bearer $LOGPROX_ADMIN_TOKEN" http://localhost:3000/config | jq .
 
-# Reload configuration
-curl -X POST http://localhost:3000/config/reload
+# Reload configuration, with LOGPROX_ADMIN_TOKEN set
+curl -X POST -H "Authorization: Bearer $LOGPROX_ADMIN_TOKEN" http://localhost:3000/config/reload
 
 # View documentation
 curl http://localhost:3000/config/docs

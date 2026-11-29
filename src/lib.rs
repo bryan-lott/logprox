@@ -41,8 +41,28 @@
 
 pub mod config;
 pub mod handlers;
+#[doc(hidden)]
+pub mod timefmt;
 
-pub use handlers::{get_config, get_config_docs, get_health_check, proxy_handler, reload_config};
+pub use handlers::{get_config, get_config_docs, get_health_check, proxy_handler, reload_config, AdminAuth};
+
+use axum::routing::{get, post};
+use std::sync::Arc;
+
+/// The full LogProx router: health check, config endpoints and the proxy fallback.
+/// The admin endpoints need a token in `admin`; see [`AdminAuth`].
+pub fn router(config: Arc<config::ConfigHolder>, admin: AdminAuth) -> axum::Router {
+    let admin_routes = axum::Router::new()
+        .route("/config", get(get_config))
+        .route("/config/reload", post(reload_config))
+        .route_layer(axum::middleware::from_fn_with_state(admin, handlers::require_admin));
+    axum::Router::new()
+        .route("/health", get(get_health_check))
+        .route("/config/docs", get(get_config_docs))
+        .merge(admin_routes)
+        .fallback(proxy_handler)
+        .with_state(config)
+}
 
 #[doc(hidden)]
 pub use handlers::proxy::{extract_upstream_url, parse_duration_string};
