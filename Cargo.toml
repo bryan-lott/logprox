@@ -24,7 +24,7 @@ path = "src/lib.rs"
 
 [dependencies]
 tokio = { version = "1.36", features = ["full"] }
-axum = { version = "0.7", features = ["macros"] }
+axum = { version = "0.8", features = ["macros"] }
 reqwest = { version = "0.12", features = ["json", "stream"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json"] }
