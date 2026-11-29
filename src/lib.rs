@@ -64,5 +64,44 @@ pub fn router(config: Arc<config::ConfigHolder>, admin: AdminAuth) -> axum::Rout
         .with_state(config)
 }
 
+/// Serves `app` on `listener` forever, like `axum::serve`, but closes any HTTP/1 connection
+/// whose client takes longer than `header_read_timeout` to send a request's headers (including
+/// an idle connection that never sends one). Request bodies are bounded separately, by
+/// `server.body_read_timeout` in the proxy handler.
+pub async fn serve(listener: tokio::net::TcpListener, app: axum::Router, header_read_timeout: std::time::Duration) {
+    use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+    let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(header_read_timeout);
+    loop {
+        let (stream, _) = match listener.accept().await {
+            Ok(conn) => conn,
+            Err(e) => {
+                // Usually out of file descriptors: back off instead of spinning.
+                tracing::warn!(error = %e, "accept failed");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let builder = builder.clone();
+        let service = hyper_util::service::TowerToHyperService::new(app.clone());
+        tokio::spawn(async move {
+            // The HTTP/1-vs-HTTP/2 detection waits for the first bytes with no timeout of its own.
+            let mut first = [0u8; 1];
+            if !matches!(tokio::time::timeout(header_read_timeout, stream.peek(&mut first)).await, Ok(Ok(n)) if n > 0) {
+                return;
+            }
+            if let Err(e) = builder
+                .serve_connection_with_upgrades(TokioIo::new(stream), service)
+                .await
+            {
+                tracing::debug!(error = %e, "connection closed with error");
+            }
+        });
+    }
+}
+
 #[doc(hidden)]
 pub use handlers::proxy::{extract_upstream_url, parse_duration_string};

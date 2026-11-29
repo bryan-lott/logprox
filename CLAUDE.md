@@ -76,6 +76,10 @@ tests/                   # Integration & unit tests
 
 **SSRF Protection**: `validate_upstream_ssrf` in `ssrf.rs` checks the URL (scheme, allow/deny lists, IP literals via `url.host()`) before forwarding; hostnames are checked after DNS by `PublicOnlyResolver`, and redirects are never followed. Default policy: http/https only, non-public IPs blocked. Controlled via `upstream:` config section (`UpstreamConfig`). Set `allow_private_networks: true` when proxying to internal services. Benchmarks proxy localhost so they use `UpstreamConfig { allow_private_networks: true, ..Default::default() }`.
 
+**Slow Clients**: `logprox::serve` (used by `main.rs`) closes connections whose headers don't arrive within `server.header_read_timeout`; `proxy_handler` returns 408 when the body takes longer than `server.body_read_timeout`.
+
+**Drop Rule Matching**: `should_drop_request_parts` matches path/query patterns against the raw text and `normalize_for_matching` (percent-decoded once, lowercased); logging rules use the raw text only.
+
 **Lazy Static HTTP Clients**: `PUBLIC_ONLY_HTTP_CLIENT` (public-only DNS resolver, env proxies ignored; the default) and `HTTP_CLIENT` (used when `allow_private_networks` is true or `allowed_hosts` is set). Both have redirects disabled; `rewrite_location` turns `Location` into proxy form.
 
 **Admin Endpoints**: `/config` and `/config/reload` sit behind `require_admin`: disabled (403) without `LOGPROX_ADMIN_TOKEN`, otherwise `Authorization: Bearer <token>` required (401). No client-address exception, on purpose.

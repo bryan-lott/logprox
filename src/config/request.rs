@@ -43,7 +43,7 @@ pub struct LoggingRule {
     pub match_conditions: MatchConditions,
     pub capture: CaptureConfig,
     /// Upstream timeout for requests matching this rule (e.g. `"30s"`, `"500ms"`).
-    /// No timeout applied if absent.
+    /// `upstream.timeout` applies if absent. Validated at load (must parse and be non-zero).
     #[serde(default)]
     pub timeout: Option<String>,
 }

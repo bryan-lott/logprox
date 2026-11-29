@@ -13,6 +13,8 @@ async fn main() {
         eprintln!("Failed to load config from {}: {}", config_file, e);
         std::process::exit(1);
     });
+    // Validated by from_file; read once, because the listener is set up only at startup.
+    let header_read_timeout = config.server.parse_header_read_timeout().expect("validated at load");
     let config_holder = Arc::new(ConfigHolder::new(config));
 
     let admin = logprox::AdminAuth::from_env();
@@ -30,10 +32,5 @@ async fn main() {
 
     // Run it
     let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .await
-    .unwrap();
+    logprox::serve(listener, app, header_read_timeout).await;
 }

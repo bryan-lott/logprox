@@ -19,7 +19,10 @@ async fn setup_test_servers() -> (String, String) {
     });
 
     let config = Config {
-        server: ServerConfig { port: 0 },
+        server: ServerConfig {
+            port: 0,
+            ..Default::default()
+        },
         logging: LoggingConfig {
             default: false,
             rules: vec![],

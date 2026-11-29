@@ -30,7 +30,10 @@ async fn env_proxy_variables_do_not_bypass_the_resolver_check() {
     std::env::remove_var("no_proxy");
 
     let config = Arc::new(ConfigHolder::new(Config {
-        server: ServerConfig { port: 3000 },
+        server: ServerConfig {
+            port: 3000,
+            ..Default::default()
+        },
         logging: LoggingConfig {
             default: false,
             rules: vec![],

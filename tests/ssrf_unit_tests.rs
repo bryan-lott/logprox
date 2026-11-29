@@ -109,6 +109,12 @@ fn denied_hosts_match_every_spelling_of_the_same_host() {
         ("metadata.google.internal", "http://metadata.google.internal./"),
         ("metadata.google.internal", "http://METADATA.Google.internal/"),
         ("Metadata.Google.Internal.", "http://metadata.google.internal/"),
+        // Entries are normalised the way URL hosts are: IDNA and the numeric IPv4 forms.
+        ("bücher.de", "http://xn--bcher-kva.de/"),
+        ("xn--bcher-kva.de", "http://bücher.de/"),
+        ("2852039166", "http://169.254.169.254/"),
+        ("0xa9.254.169.254", "http://169.254.169.254/"),
+        ("169.254.169.254", "http://2852039166/"),
     ] {
         assert_eq!(
             validate_upstream_ssrf(url, &denying(entry)),
@@ -160,5 +166,45 @@ fn resolver_error_explains_the_block() {
     assert_eq!(
         NonPublicAddressError.to_string(),
         "host resolves only to non-public addresses"
+    );
+}
+
+#[test]
+fn denied_hosts_win_over_allowed_hosts() {
+    let cfg = UpstreamConfig {
+        allowed_hosts: vec!["api.example.com".into(), "other.example.com".into()],
+        denied_hosts: vec!["api.example.com".into()],
+        ..Default::default()
+    };
+    assert_eq!(
+        validate_upstream_ssrf("https://api.example.com/", &cfg),
+        Err("host explicitly denied")
+    );
+    assert_eq!(validate_upstream_ssrf("https://other.example.com/", &cfg), Ok(()));
+}
+
+#[test]
+fn unusable_list_entries_fail_closed() {
+    // from_file rejects these; a config built in code must not fail open either.
+    let denying = UpstreamConfig {
+        denied_hosts: vec!["169.254.169.254:80".into()],
+        ..private_allowed()
+    };
+    assert_eq!(
+        validate_upstream_ssrf("http://169.254.169.254/", &denying),
+        Err("invalid denied_hosts entry")
+    );
+    assert_eq!(
+        validate_upstream_ssrf("http://example.com/", &denying),
+        Err("invalid denied_hosts entry")
+    );
+
+    let allowing = UpstreamConfig {
+        allowed_hosts: vec!["example.com:443".into()],
+        ..Default::default()
+    };
+    assert_eq!(
+        validate_upstream_ssrf("https://example.com/", &allowing),
+        Err("host not in allowlist")
     );
 }

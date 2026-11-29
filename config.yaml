@@ -1,6 +1,10 @@
 server:
   # Server configuration
   port: 3000
+  # A client must send its request headers within header_read_timeout and its body within
+  # body_read_timeout (else 408), so a stalled client can't hold a connection open.
+  # header_read_timeout: 10s
+  # body_read_timeout: 30s
 
 # To proxy requests: http://localhost:3000/https://httpbin.org/anything
 # Everything after the first slash becomes the upstream URL
@@ -105,7 +109,8 @@ drop:
 
 upstream:
   # SSRF protection — controls which upstream targets the proxy may reach.
-  # Defaults are secure: only http/https, private/loopback IPs blocked.
+  # Defaults are secure: only http/https, and non-public addresses blocked, whether given as an
+  # IP or reached through a hostname.
 
   # Permit requests to private/loopback/link-local IP ranges (e.g. 127.x, 10.x, 192.168.x).
   # Enable when proxying to internal services.
@@ -116,12 +121,14 @@ upstream:
   #   - "http"
   #   - "https"
 
-  # If set, ONLY these hosts are permitted (exact match). Takes priority over denied_hosts.
+  # If set, ONLY these hosts are permitted, and they may resolve to private addresses.
+  # Entries are bare hosts: no port, path or scheme.
   # allowed_hosts:
   #   - "api.example.com"
   #   - "10.0.0.1"
 
-  # Hosts always blocked regardless of other settings.
+  # Hosts always blocked, even when also in allowed_hosts. Matched by name, not by resolved
+  # address: a denied IP is still reachable through a hostname that points at it.
   # denied_hosts:
   #   - "169.254.169.254"  # AWS metadata service
 

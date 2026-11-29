@@ -73,17 +73,27 @@ pub fn validate_upstream_ssrf(url_str: &str, cfg: &UpstreamConfig) -> Result<(),
         url::Host::Domain(name) => HostKey::name(name),
     };
 
-    // Allowlist: if set, host must be in it (allowlist takes priority)
+    // Denylist first, so a host on both lists is denied. An entry that can't be parsed (config
+    // built in code; from_file rejects them) denies everything rather than nothing.
+    for entry in &cfg.denied_hosts {
+        match HostKey::parse(entry) {
+            None => return Err("invalid denied_hosts entry"),
+            Some(denied) if denied == host => return Err("host explicitly denied"),
+            Some(_) => {}
+        }
+    }
+
+    // Allowlist: if set, host must be in it, and it lifts the private-address check.
     if !cfg.allowed_hosts.is_empty() {
-        return if cfg.allowed_hosts.iter().any(|h| HostKey::parse(h) == host) {
+        return if cfg
+            .allowed_hosts
+            .iter()
+            .any(|h| HostKey::parse(h).as_ref() == Some(&host))
+        {
             Ok(())
         } else {
             Err("host not in allowlist")
         };
-    }
-
-    if cfg.denied_hosts.iter().any(|h| HostKey::parse(h) == host) {
-        return Err("host explicitly denied");
     }
 
     if let HostKey::Ip(ip) = host {
@@ -95,9 +105,15 @@ pub fn validate_upstream_ssrf(url_str: &str, cfg: &UpstreamConfig) -> Result<(),
     Ok(())
 }
 
+/// True if `entry` is usable in `allowed_hosts`/`denied_hosts`: a bare host name or IP address,
+/// with no port, path, userinfo or scheme.
+pub fn is_valid_host_entry(entry: &str) -> bool {
+    HostKey::parse(entry).is_some()
+}
+
 /// A host in comparable form, so allow/deny entries match every spelling of the same host:
-/// IPs by value (IPv4-mapped IPv6 as IPv4, brackets optional), names case-insensitively and
-/// without a trailing dot.
+/// IPs by value (IPv4-mapped IPv6 as IPv4, brackets optional, numeric IPv4 forms), names as
+/// URL hosts are normalised (IDNA, lowercase) and without a trailing dot.
 #[derive(Debug, PartialEq, Eq)]
 enum HostKey {
     Ip(IpAddr),
@@ -116,17 +132,27 @@ impl HostKey {
         HostKey::Name(name.trim_end_matches('.').to_ascii_lowercase())
     }
 
-    /// Parses an allow/deny list entry.
-    fn parse(entry: &str) -> Self {
+    /// Parses an allow/deny list entry with the same host parser URLs go through; `None` if it
+    /// isn't a bare host (has a port, path, userinfo or scheme, or doesn't parse).
+    fn parse(entry: &str) -> Option<Self> {
         let entry = entry.trim();
         let unbracketed = entry
             .strip_prefix('[')
             .and_then(|e| e.strip_suffix(']'))
             .unwrap_or(entry);
-        match unbracketed.parse::<IpAddr>() {
-            Ok(ip) => HostKey::ip(ip),
-            Err(_) => HostKey::name(entry),
+        if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+            return Some(HostKey::ip(ip));
         }
+        let not_a_bare_host = |c: char| matches!(c, ':' | '/' | '\\' | '?' | '#' | '@') || c.is_whitespace();
+        if entry.is_empty() || entry.contains(not_a_bare_host) {
+            return None;
+        }
+        let url = reqwest::Url::parse(&format!("http://{entry}/")).ok()?;
+        Some(match url.host()? {
+            url::Host::Ipv4(v4) => HostKey::ip(IpAddr::V4(v4)),
+            url::Host::Ipv6(v6) => HostKey::ip(IpAddr::V6(v6)),
+            url::Host::Domain(name) => HostKey::name(name),
+        })
     }
 }
 

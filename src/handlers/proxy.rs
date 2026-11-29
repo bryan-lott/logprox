@@ -24,6 +24,8 @@ pub enum ProxyError {
     TimeoutError,
     BodyReadError,
     BodyTooLarge,
+    /// The client didn't finish sending the request body within `server.body_read_timeout`.
+    RequestBodyTimeout,
 }
 
 impl IntoResponse for ProxyError {
@@ -59,6 +61,10 @@ impl IntoResponse for ProxyError {
             ProxyError::BodyTooLarge => (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 serde_json::json!({"error": "Request body too large"}),
+            ),
+            ProxyError::RequestBodyTimeout => (
+                StatusCode::REQUEST_TIMEOUT,
+                serde_json::json!({"error": "Request body not received in time"}),
             ),
         };
 
@@ -138,10 +144,17 @@ pub async fn proxy_handler(State(config): State<Arc<ConfigHolder>>, req: Request
 
     // --- Read body (with size cap) before any rule evaluation ---
     // Rules with body conditions need the real body to match correctly.
-    let body_bytes = match axum::body::to_bytes(req.into_body(), MAX_BODY_SIZE).await {
-        Ok(b) => b,
-        Err(_) => return ProxyError::BodyTooLarge.into_response(),
-    };
+    let body_read_timeout = config
+        .get()
+        .server
+        .parse_body_read_timeout()
+        .unwrap_or(std::time::Duration::from_secs(30));
+    let body_bytes =
+        match tokio::time::timeout(body_read_timeout, axum::body::to_bytes(req.into_body(), MAX_BODY_SIZE)).await {
+            Ok(Ok(b)) => b,
+            Ok(Err(_)) => return ProxyError::BodyTooLarge.into_response(),
+            Err(_) => return ProxyError::RequestBodyTimeout.into_response(),
+        };
     let body_content = String::from_utf8_lossy(&body_bytes).to_string();
 
     // --- Drop check (with real body, before URL extraction so drop rules apply to all paths) ---
@@ -272,7 +285,7 @@ pub async fn proxy_handler(State(config): State<Arc<ConfigHolder>>, req: Request
         let name_str = name.as_str();
         if !HOP_BY_HOP.iter().any(|h| h.eq_ignore_ascii_case(name_str)) {
             if let Ok(header_name) = HeaderName::from_bytes(name_str.as_bytes()) {
-                let value = if header_name == axum::http::header::LOCATION {
+                let value = if header_name == axum::http::header::LOCATION && status.is_redirection() {
                     rewrite_location(&upstream_url, value)
                 } else {
                     value.clone()

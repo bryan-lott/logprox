@@ -127,13 +127,16 @@ async fn no_query_means_no_query_field() {
 }
 
 #[tokio::test]
-async fn query_is_not_logged_on_request_entries_unless_captured() {
+async fn request_entries_log_the_query_only_when_captured() {
     let upstream = spawn_upstream().await;
     let yaml = LOG_PATH_AND_QUERY.replace("        query: true\n", "");
     let (_, logs) = send(config(&yaml), &format!("/{upstream}/search?q=x")).await;
     let request = &logs.entries("request")[0];
     assert_eq!(request["path"], format!("/{upstream}/search"));
     assert!(request.get("query").is_none(), "{request}");
+    // Response entries identify the request by method, path and query regardless of capture.
+    let response = &logs.entries("response")[0];
+    assert_eq!(response["request_query"], "q=x", "{response}");
 }
 
 #[tokio::test]
@@ -218,4 +221,89 @@ drop:
     assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
     let (status, _) = send(config(yaml), &format!("/{upstream}/slow")).await;
     assert_eq!(status, StatusCode::OK);
+}
+
+// The log-capture harness above also pins the other captured fields, which no test inspected.
+
+#[tokio::test]
+async fn captured_headers_and_bodies_appear_in_log_entries() {
+    let upstream = spawn_upstream().await;
+    let yaml = r#"
+logging:
+  default: false
+  rules:
+    - name: headers
+      match_conditions: {}
+      capture:
+        headers: ["x-trace", "x-absent"]
+drop:
+  default: false
+  rules: []
+response_logging:
+  default: false
+  rules:
+    - name: bodies
+      match_conditions: {}
+      capture:
+        body: true
+        headers: ["content-type"]
+"#;
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let app = router(Arc::new(ConfigHolder::new(config(yaml))), AdminAuth::default());
+    let req = Request::builder()
+        .uri(format!("/{upstream}/x"))
+        .header("x-trace", "abc")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::OK);
+
+    let request = &captured.entries("request")[0];
+    assert_eq!(request["headers"], serde_json::json!({ "x-trace": "abc" }));
+    let response = &captured.entries("response")[0];
+    assert_eq!(response["body"], "ok");
+    assert_eq!(response["headers"]["content-type"], "text/plain; charset=utf-8");
+}
+
+#[tokio::test]
+async fn absent_captured_headers_leave_no_headers_field() {
+    let upstream = spawn_upstream().await;
+    let yaml = r#"
+logging:
+  default: false
+  rules:
+    - name: headers
+      match_conditions: {}
+      capture:
+        headers: ["x-absent"]
+drop:
+  default: false
+  rules: []
+response_logging:
+  default: false
+  rules:
+    - name: headers
+      match_conditions: {}
+      capture:
+        headers: ["x-absent"]
+"#;
+    let (_, logs) = send(config(yaml), &format!("/{upstream}/x")).await;
+    let request = &logs.entries("request")[0];
+    assert!(request.get("headers").is_none(), "{request}");
+    let response = &logs.entries("response")[0];
+    assert!(response.get("headers").is_none(), "{response}");
+}
+
+#[tokio::test]
+async fn default_response_logging_logs_the_body() {
+    let upstream = spawn_upstream().await;
+    let yaml = "logging:\n  default: false\n  rules: []\ndrop:\n  default: false\n  rules: []\nresponse_logging:\n  default: true\n  rules: []\n";
+    let (_, logs) = send(config(yaml), &format!("/{upstream}/x")).await;
+    assert_eq!(logs.entries("response")[0]["body"], "ok");
 }

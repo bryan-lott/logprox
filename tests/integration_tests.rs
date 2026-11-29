@@ -109,6 +109,10 @@ async fn spawn_upstream() -> String {
             get(|| async { (StatusCode::FOUND, [("location", "/get")], "moved") }),
         )
         .route(
+            "/created",
+            axum::routing::post(|| async { (StatusCode::CREATED, [("location", "/items/5")], "") }),
+        )
+        .route(
             "/redirect-absolute",
             get(|| async {
                 (
@@ -138,7 +142,10 @@ fn allow_loopback(mut config: Config) -> Config {
 #[tokio::test]
 async fn test_health_check() {
     let config = Arc::new(ConfigHolder::new(Config {
-        server: ServerConfig { port: 3000 },
+        server: ServerConfig {
+            port: 3000,
+            ..Default::default()
+        },
         logging: LoggingConfig {
             default: false,
             rules: vec![],
@@ -173,7 +180,10 @@ async fn test_health_check() {
 #[tokio::test]
 async fn test_get_config() {
     let config = Arc::new(ConfigHolder::new(Config {
-        server: ServerConfig { port: 3000 },
+        server: ServerConfig {
+            port: 3000,
+            ..Default::default()
+        },
         logging: LoggingConfig {
             default: false,
             rules: vec![],
@@ -211,7 +221,10 @@ async fn test_get_config() {
 #[tokio::test]
 async fn test_get_config_docs() {
     let config = Arc::new(ConfigHolder::new(Config {
-        server: ServerConfig { port: 3000 },
+        server: ServerConfig {
+            port: 3000,
+            ..Default::default()
+        },
         logging: LoggingConfig {
             default: false,
             rules: vec![],
@@ -253,7 +266,10 @@ async fn test_get_config_docs() {
 #[tokio::test]
 async fn test_proxy_handler_drop_request() {
     let config = Arc::new(ConfigHolder::new(Config {
-        server: ServerConfig { port: 3000 },
+        server: ServerConfig {
+            port: 3000,
+            ..Default::default()
+        },
         logging: LoggingConfig {
             default: false,
             rules: vec![],
@@ -400,7 +416,10 @@ async fn test_forward_various_status_codes() {
 #[tokio::test]
 async fn test_timeout_with_short_timeout() {
     let config = Config {
-        server: ServerConfig { port: 3000 },
+        server: ServerConfig {
+            port: 3000,
+            ..Default::default()
+        },
         logging: LoggingConfig {
             default: false,
             rules: vec![LoggingRule {
@@ -456,7 +475,10 @@ async fn test_timeout_with_short_timeout() {
 #[tokio::test]
 async fn test_timeout_with_no_timeout_rule() {
     let config = Config {
-        server: ServerConfig { port: 3000 },
+        server: ServerConfig {
+            port: 3000,
+            ..Default::default()
+        },
         logging: LoggingConfig {
             default: false,
             rules: vec![LoggingRule {
@@ -508,7 +530,10 @@ async fn test_timeout_with_no_timeout_rule() {
 #[tokio::test]
 async fn test_upstream_error_handling() {
     let config = Config {
-        server: ServerConfig { port: 3000 },
+        server: ServerConfig {
+            port: 3000,
+            ..Default::default()
+        },
         logging: LoggingConfig {
             default: false,
             rules: vec![],
@@ -539,7 +564,10 @@ async fn test_upstream_error_handling() {
 #[tokio::test]
 async fn test_malformed_upstream_url() {
     let config = Config {
-        server: ServerConfig { port: 3000 },
+        server: ServerConfig {
+            port: 3000,
+            ..Default::default()
+        },
         logging: LoggingConfig {
             default: false,
             rules: vec![],
@@ -570,7 +598,10 @@ async fn test_malformed_upstream_url() {
 #[tokio::test]
 async fn test_empty_upstream_url() {
     let config = Config {
-        server: ServerConfig { port: 3000 },
+        server: ServerConfig {
+            port: 3000,
+            ..Default::default()
+        },
         logging: LoggingConfig {
             default: false,
             rules: vec![],
@@ -607,7 +638,10 @@ async fn proxied_status(config: Config, method: &str, uri: &str, body: Vec<u8>) 
 
 fn base_config() -> Config {
     Config {
-        server: ServerConfig { port: 3000 },
+        server: ServerConfig {
+            port: 3000,
+            ..Default::default()
+        },
         logging: LoggingConfig {
             default: false,
             rules: vec![],
@@ -1027,4 +1061,19 @@ async fn test_url_in_query_string_does_not_change_the_checked_host() {
             "{uri} should be blocked"
         );
     }
+}
+
+#[tokio::test]
+async fn test_location_on_non_redirect_responses_is_left_alone() {
+    // 201 Created's Location names the new resource for the API client; it isn't a redirect.
+    let upstream = spawn_upstream().await;
+    let app = create_test_app(allow_loopback(base_config()));
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/{upstream}/created"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    assert_eq!(resp.headers().get("location").unwrap(), "/items/5");
 }
